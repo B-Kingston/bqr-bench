@@ -107,10 +107,18 @@ fn main() {
         "write-svg" => std::fs::write(last, svg_text(&code, scale)).unwrap(),
         "write-png" => std::fs::write(last, png(&code, scale)).unwrap(),
         "write-png-best" => {
+            // the smaller of the two filter choices: on these pictures no filter often wins
             let img = code.render::<Luma<u8>>().module_dimensions(scale, scale).build();
-            let mut out = Vec::new();
-            img.write_with_encoder(PngEncoder::new_with_quality(&mut out, CompressionType::Best, FilterType::Adaptive)).unwrap();
-            std::fs::write(last, out).unwrap();
+            let smallest = [FilterType::Adaptive, FilterType::NoFilter]
+                .into_iter()
+                .map(|filter| {
+                    let mut out = Vec::new();
+                    img.write_with_encoder(PngEncoder::new_with_quality(&mut out, CompressionType::Best, filter)).unwrap();
+                    out
+                })
+                .min_by_key(Vec::len)
+                .unwrap();
+            std::fs::write(last, smallest).unwrap();
         }
         _ => panic!("unknown op {op}"),
     }

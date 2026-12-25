@@ -80,6 +80,16 @@ def stage(bqr):
     return src
 
 
+def build_peak(src, tasks):
+    """One small program per task, so peak memory counts only what the task needs."""
+    if not (src / "qrside").exists():
+        shutil.copytree(HERE / "qrcode-side" / "conform", src / "qrside", ignore=shutil.ignore_patterns(".blood"))
+        workspace = (src / "workspace.blood").read_text()
+        (src / "workspace.blood").write_text(workspace.replace('"conform"]', '"conform", "qrside"]'))
+        run([find_blood(), "pkg", "fetch"], cwd=src)
+    return {t: build_blood(src, f"qrside.peak_{t}.main", f"peak-{t}.bin") for t in tasks}
+
+
 def build_blood(src, entry, name):
     out = WORK / name
     run([find_blood(), "build", "--release", entry, "-o", str(out)], cwd=src)
@@ -89,7 +99,8 @@ def build_blood(src, entry, name):
 def build_fast_qr():
     target = WORK / "oracle-target"
     build = ["cargo", "build", "--release", "--locked",
-             "--bin", "bench", "--bin", "oracle", "--bin", "minimal"]
+             "--bin", "bench", "--bin", "oracle", "--bin", "minimal",
+             "--bin", "peak_encode", "--bin", "peak_png"]
     if shutil.which("cargo"):
         env = dict(os.environ, CARGO_TARGET_DIR=str(target))
         p = subprocess.run(build, cwd=str(HERE / "oracle"), env=env)
@@ -106,7 +117,7 @@ def build_fast_qr():
         sys.exit("need cargo or docker to build the fast_qr side")
     if p.returncode != 0:
         sys.exit("fast_qr build failed")
-    return {name: target / "release" / name for name in ("bench", "oracle", "minimal")}
+    return {name: target / "release" / name for name in ("bench", "oracle", "minimal", "peak_encode", "peak_png")}
 
 
 def describe(bqr):
@@ -267,6 +278,7 @@ def main():
     conform = build_blood(src, "conform.main", "conform.bin")
     bqr_minimal = build_blood(src, "app.minimal", "bqr-minimal.bin")
     fast = build_fast_qr()
+    peak = build_peak(src, ["encode", "png"])
 
     load = os.getloadavg()[0]
     if load > 1.0:
@@ -289,12 +301,14 @@ def main():
     emit()
     emit("## Peak memory")
     emit()
+    emit("Each task has its own small program on both sides, which repeats it; median of 5 runs.")
+    emit()
     emit("| case | bqr MiB | fast_qr MiB |")
     emit("|---|---:|---:|")
-    for case, bi, fi in (("full-v40", 2000, 30), ("render-png-v40", 200, 100)):
-        a = run_rss(conform, [case, bi])
-        b = run_rss(fast["bench"], ["fast_qr", case, fi])
-        emit(f"| {case} | {a:.1f} | {b:.1f} |")
+    for case, task, bi, fi in (("full-v40", "encode", 2000, 100), ("render-png-v40", "png", 200, 100)):
+        a = statistics.median(run_rss(peak[task], [1, bi]) for _ in range(5))
+        b = statistics.median(run_rss(fast[f"peak_{task}"], [1, fi]) for _ in range(5))
+        emit(f"| {case} | {a:.2f} | {b:.2f} |")
 
     emit()
     emit("## Binary size (stripped minimal encode program)")

@@ -1,0 +1,95 @@
+// One small program per task for the peak memory table. The timing program holds
+// every task and all of bqr.image's picture decoders; its pages would count too.
+
+namespace qrside.peak
+
+/// The code all of these draw, version 40, and the repeat count and scale asked for.
+pub fn setup() -> (bqr.QrCode, u64, u64) needs { std.sys.Env } fails { bqr.Error } {
+    let args: Vec<str> = std.os.args()
+    let scale: u64 = (try std.text.parse_u64(args[0])).ok() ?? 1
+    let n: u64 = (try std.text.parse_u64(args[1])).ok() ?? 1
+    let o = bqr.Options.default().with_ecl(.M).with_version(.V40).with_mask(.HorizontalLines)
+    (bqr.encode(b"fast_qr bench", o)?, scale, n)
+}
+
+namespace qrside.peak_encode
+
+pub fn main() -> u8 needs { std.sys.Env } {
+    let n: u64 = (try std.text.parse_u64(std.os.args()[1])).ok() ?? 1
+    let input: Vec<u8> = Vec.filled(2300, 'a')
+    for _ in 0..n {
+        input[0] = std.u8.black_box(input[0])
+        let q = bqr.encode(input, bqr.Options.default().with_ecl(.M)) catch { _ => return 3 }
+        let _ = std.u64.black_box(q.row_word(9, 0))
+    }
+    0
+}
+
+namespace qrside.peak_svg
+
+pub fn main() -> u8 needs { std.sys.Env } {
+    let (q, _, n) = qrside.peak.setup() catch { _ => return 3 }
+    for _ in 0..n { let _ = std.u64.black_box(bqr.to_svg(q, bqr.SvgOptions.default()).len()) }
+    0
+}
+
+namespace qrside.peak_pixmap
+
+// Out of the loop, so an image is freed before the next one, as on the Rust side.
+@inline(never)
+priv fn draw(q: bqr.QrCode, o: bqr.image.Options) -> u64 {
+    let p = bqr.image.to_pixmap(q, o) catch { _ => return 0 }
+    std.u64.black_box(p.pixels.len())
+}
+
+pub fn main() -> u8 needs { std.sys.Env } {
+    let (q, scale, n) = qrside.peak.setup() catch { _ => return 3 }
+    let o = bqr.image.Options.default().with_fit_width((q.size() + 8) * scale)
+    for _ in 0..n { if draw(q, o) == 0 { return 5 } }
+    0
+}
+
+namespace qrside.peak_png
+
+@inline(never)
+priv fn draw(q: bqr.QrCode, o: bqr.image.Options) -> u64 {
+    let p = bqr.image.to_png(q, o) catch { _ => return 0 }
+    std.u64.black_box(p.len())
+}
+
+pub fn main() -> u8 needs { std.sys.Env } {
+    let (q, scale, n) = qrside.peak.setup() catch { _ => return 3 }
+    let o = bqr.image.Options.default().with_fit_width((q.size() + 8) * scale)
+    for _ in 0..n { if draw(q, o) == 0 { return 5 } }
+    0
+}
+
+namespace qrside.peak_plain_pixmap
+
+@inline(never)
+priv fn draw(q: bqr.QrCode, o: bqr.image.PlainOptions) -> u64 {
+    let p = bqr.image.plain_pixmap(q, o) catch { _ => return 0 }
+    std.u64.black_box(p.pixels.len())
+}
+
+pub fn main() -> u8 needs { std.sys.Env } {
+    let (q, scale, n) = qrside.peak.setup() catch { _ => return 3 }
+    let o = bqr.image.PlainOptions.default().with_fit_width((q.size() + 8) * scale)
+    for _ in 0..n { if draw(q, o) == 0 { return 5 } }
+    0
+}
+
+namespace qrside.peak_plain_png
+
+@inline(never)
+priv fn draw(q: bqr.QrCode, o: bqr.image.PlainOptions) -> u64 {
+    let p = bqr.image.plain_png(q, o) catch { _ => return 0 }
+    std.u64.black_box(p.len())
+}
+
+pub fn main() -> u8 needs { std.sys.Env } {
+    let (q, scale, n) = qrside.peak.setup() catch { _ => return 3 }
+    let o = bqr.image.PlainOptions.default().with_fit_width((q.size() + 8) * scale)
+    for _ in 0..n { if draw(q, o) == 0 { return 5 } }
+    0
+}

@@ -56,6 +56,7 @@ ENCODE_CASES = [
 ]
 RENDER_VERSIONS = [3, 10, 40]
 SCALES = [1, 8]
+PEAK_TASKS = ["encode", "pixmap", "png", "svg"]
 
 
 def build_rust():
@@ -77,7 +78,7 @@ def build_rust():
         sys.exit("need cargo or docker to build the qrcode side")
     if p.returncode != 0:
         sys.exit("qrcode build failed")
-    return {n: target / "release" / n for n in ("bench", "check", "minimal", "empty")}
+    return {n: target / "release" / n for n in ["bench", "check", "minimal", "empty"] + [f"peak_{t}" for t in PEAK_TASKS]}
 
 
 def build_blood(bqr):
@@ -90,7 +91,8 @@ def build_blood(bqr):
     run([base.find_blood(), "pkg", "fetch"], cwd=src)
     return (base.build_blood(src, "qrside.main", "qrside.bin"),
             base.build_blood(src, "app.minimal", "bqr-minimal.bin"),
-            base.build_blood(src, "app.empty", "bqr-empty.bin"))
+            base.build_blood(src, "app.empty", "bqr-empty.bin"),
+            {t: base.build_blood(src, f"qrside.peak_{t}.main", f"peak-{t}.bin") for t in PEAK_TASKS + ["plain_pixmap", "plain_png"]})
 
 
 class Case:
@@ -168,7 +170,7 @@ def main():
     version, commit = base.describe(bqr)
     WORK.mkdir(parents=True, exist_ok=True)
     print("building...", file=sys.stderr)
-    blood, bqr_min, bqr_empty = build_blood(bqr)
+    blood, bqr_min, bqr_empty, bqr_peak = build_blood(bqr)
     r = build_rust()
     rust, check = str(r["bench"]), str(r["check"])
     blood = str(blood)
@@ -277,7 +279,7 @@ def main():
     emit()
     emit("## PNG size (bytes)")
     emit()
-    emit("| case | bqr | qrcode + image default | ratio | qrcode + image best | ratio |")
+    emit("| case | bqr | qrcode + image default | ratio | qrcode + image smallest | ratio |")
     emit("|---|---:|---:|---:|---:|---:|")
     for row in png_rows:
         emit(row)
@@ -292,27 +294,23 @@ def main():
     emit()
     emit("## Peak memory (MiB, median of 5 runs)")
     emit()
+    emit("Each task has its own small program on both sides, which repeats it. The programs "
+         "behind the timings hold every task, and their unused code counted here before. `plain_*` draw square modules in two "
+         "colours, all that qrcode does; `to_*` also hold bqr's shapes and picture decoders.")
+    emit()
     emit("| case | bqr | qrcode | ratio |")
     emit("|---|---:|---:|---:|")
-    big = Case(tools, "2300 bytes", b"a" * 2300, "M", 0)
-    v40 = renders[-1]
 
-    def peak(argv):
-        return statistics.median(base.run_rss(argv[0], argv[1:]) for _ in range(5))
+    def peak(program, *args):
+        return statistics.median(base.run_rss(program, args) for _ in range(5))
 
-    jobs = [("encode 2300 bytes, pinned",
-             [blood, "enc", big.data.hex(), "M", "0", "-", "1", "5000"],
-             [rust, "enc-pinned", big.data.hex(), "M", "40", "B", "1", "200"])]
-    jobs.append(("encode 2300 bytes, auto", jobs[0][1],
-                 [rust, "enc-auto", big.data.hex(), "M", "0", "B", "1", "200"]))
-    for op in ("pixmap", "png", "svg"):
-        for scale in SCALES:
-            b, q = argv_of(v40, scale)
-            jobs.append((f"{op} v40, {(v40.size + 8) * scale} px",
-                         with_op(b, op) + ["200"], with_op(q, op) + ["100"]))
-    for name, b, q in jobs:
-        x, y = peak(b), peak(q)
-        emit(f"| {name} | {x:.1f} | {y:.1f} | {x / y:.2f} |")
+    side = renders[-1].size + 8
+    jobs = [("encode 2300 bytes", "encode", "encode", 1, 5000, 200)]
+    for op, task in (("plain_pixmap", "pixmap"), ("to_pixmap", "pixmap"), ("plain_png", "png"), ("to_png", "png"), ("svg", "svg")):
+        jobs += [(f"{op} v40, {side * scale} px", op.removeprefix("to_"), task, scale, 200, 100) for scale in SCALES]
+    for name, mine, theirs, scale, count, their_count in jobs:
+        x, y = peak(bqr_peak[mine], scale, count), peak(r[f"peak_{theirs}"], scale, their_count)
+        emit(f"| {name} | {x:.2f} | {y:.2f} | {x / y:.2f} |")
 
     emit()
     emit("## Binary size (stripped, bytes)")
