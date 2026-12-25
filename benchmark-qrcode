@@ -296,7 +296,7 @@ def main():
     emit()
     emit("Each task has its own small program on both sides, which repeats it. The programs "
          "behind the timings hold every task, and their unused code counted here before. `plain_*` draw square modules in two "
-         "colours, all that qrcode does; `to_*` also hold bqr's shapes and picture decoders.")
+         "colours, all that qrcode does; `to_*` also hold bqr's shapes, and are run with `Options.default()`, which leaves out the picture decoders.")
     emit()
     emit("| case | bqr | qrcode | ratio |")
     emit("|---|---:|---:|---:|")

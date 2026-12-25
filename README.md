@@ -1,9 +1,13 @@
 # bqr-bench
 
-Speed, memory, binary size and output size for bqr against Rust's fast_qr 0.15.0
-and qrcode 0.15.0.
+Speed, memory, binary size and output size for [bqr](https://github.com/B-Kingston/bqr)
+against Rust's fast_qr 0.15.0 and qrcode 0.15.0. The figures at
+https://blood-qr.org/speed/ come from here.
 
 ```sh
+git clone https://github.com/B-Kingston/bqr blood-qr
+git clone https://github.com/B-Kingston/bqr-bench
+cd bqr-bench
 ./benchmark                  # the checkout at ../blood-qr
 ./benchmark --bqr PATH       # any other bqr checkout
 ./benchmark-qrcode           # against qrcode; also takes --bqr PATH
@@ -18,7 +22,7 @@ Rust side and takes longer; `.work/` caches it.
 - `conform/`: Blood program that runs the bqr side; update it when the API changes.
   `PROTOCOL.md` describes what it answers.
 - `oracle/`: the fast_qr side.
-- `results/0.1.0.md`: the numbers published on the site.
+- `results/`: saved runs. The site uses the newest pair.
 
 ## Against qrcode
 
@@ -40,5 +44,9 @@ Read the numbers with these in mind:
 - qrcode draws square modules only, so bqr's shapes, layers and logos are not
   compared.
 - Peak memory is polled from `VmHWM` and includes each runtime's baseline.
-- The saved runs were made on a busy machine (load 6 to 10). Ratios agreed
-  closely between the two runs; absolute times moved by up to about 20%.
+- The saved runs were made on a machine with other work on it; each file gives its
+  load at the start. Ratios agree closely between runs; absolute times have moved
+  by up to about 20%, and peak memory by about 0.1 MiB.
+- `to_png` and `to_pixmap` are measured with `Options.default()`. Since 0.2.0 that
+  leaves the picture decoders out; a program that adds a logo is larger and uses
+  more memory.
