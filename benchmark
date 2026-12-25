@@ -1,0 +1,344 @@
+#!/usr/bin/env python3
+"""Benchmark bqr against fast_qr 0.15.0.
+
+    ./benchmark                  # the checkout at ../blood-qr
+    ./benchmark --bqr PATH       # any other bqr checkout
+
+Prints the tables and saves them to results/<version>-<commit>.md.
+Run on a quiet machine. BENCH_ROUNDS sets the timing rounds (default 15).
+"""
+import argparse
+import os
+import pathlib
+import platform
+import re
+import shutil
+import statistics
+import subprocess
+import sys
+import time
+
+HERE = pathlib.Path(__file__).resolve().parent
+WORK = HERE / ".work"
+ROUNDS = int(os.environ.get("BENCH_ROUNDS", "15"))
+TARGET_NS = 20_000_000
+OUT_LINES = []
+
+
+def emit(line=""):
+    print(line)
+    OUT_LINES.append(line)
+
+
+def run(argv, cwd=HERE, input_text=None, timeout=1200):
+    p = subprocess.run(
+        argv,
+        cwd=str(cwd),
+        input=input_text,
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        timeout=timeout,
+    )
+    if p.returncode != 0:
+        sys.stderr.write(f"command failed ({p.returncode}): {' '.join(map(str, argv))}\n")
+        sys.stderr.write(p.stderr[-4000:] + "\n")
+        sys.exit(1)
+    return p.stdout
+
+
+def find_blood():
+    found = shutil.which("blood")
+    if found:
+        return found
+    installed = pathlib.Path.home() / ".blood" / "bin" / "blood"
+    if installed.exists():
+        return str(installed)
+    sys.exit("blood not found")
+
+
+def stage(bqr):
+    """Copy the library beside conform, so the checkout is never written to."""
+    src = WORK / "src"
+    if src.exists():
+        shutil.rmtree(src)
+    ignore = shutil.ignore_patterns(".blood")
+    for name in ("bqr", "image", "io", "examples"):
+        shutil.copytree(bqr / name, src / name, ignore=ignore)
+    shutil.copytree(HERE / "conform", src / "conform", ignore=ignore)
+    workspace, count = re.subn(
+        r"members: \[[^\]]*\]",
+        'members: ["bqr", "image", "io", "examples", "conform"]',
+        (bqr / "workspace.blood").read_text(),
+    )
+    if count != 1:
+        sys.exit("cannot find the member list in workspace.blood")
+    (src / "workspace.blood").write_text(workspace)
+    lock = bqr / "package.lock"
+    if lock.exists():
+        shutil.copy2(lock, src / "package.lock")
+    return src
+
+
+def build_blood(src, entry, name):
+    out = WORK / name
+    run([find_blood(), "build", "--release", entry, "-o", str(out)], cwd=src)
+    return out
+
+
+def build_fast_qr():
+    target = WORK / "oracle-target"
+    build = ["cargo", "build", "--release", "--locked",
+             "--bin", "bench", "--bin", "oracle", "--bin", "minimal"]
+    if shutil.which("cargo"):
+        env = dict(os.environ, CARGO_TARGET_DIR=str(target))
+        p = subprocess.run(build, cwd=str(HERE / "oracle"), env=env)
+    elif shutil.which("docker"):
+        p = subprocess.run([
+            "docker", "run", "--rm", "--log-driver", "none",
+            "--user", f"{os.getuid()}:{os.getgid()}",
+            "-v", f"{HERE}:{HERE}", "-w", str(HERE / "oracle"),
+            "-e", f"CARGO_TARGET_DIR={target}",
+            "-e", f"CARGO_HOME={WORK / 'cargo-home'}",
+            "rust:1.88-slim",
+        ] + build)
+    else:
+        sys.exit("need cargo or docker to build the fast_qr side")
+    if p.returncode != 0:
+        sys.exit("fast_qr build failed")
+    return {name: target / "release" / name for name in ("bench", "oracle", "minimal")}
+
+
+def describe(bqr):
+    """Version and commit of the library being measured."""
+    found = re.search(r'version: "([^"]+)"', (bqr / "bqr" / "package.blood").read_text())
+    version = found.group(1) if found else "unknown"
+    commit = run(["git", "rev-parse", "--short", "HEAD"], cwd=bqr).strip()
+    changes = run(["git", "status", "--porcelain", "--", "bqr", "image", "io", "examples"], cwd=bqr)
+    return version, commit + ("-dirty" if changes.strip() else "")
+
+
+def cpu_name():
+    try:
+        for line in pathlib.Path("/proc/cpuinfo").read_text().splitlines():
+            if line.startswith("model name"):
+                return line.split(":", 1)[1].strip()
+    except OSError:
+        pass
+    return "unknown CPU"
+
+
+def stripped_size(path, work):
+    if shutil.which("strip"):
+        copy = work / (path.name + ".stripped")
+        shutil.copy2(path, copy)
+        subprocess.run(["strip", "-s", str(copy)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return copy.stat().st_size
+    return path.stat().st_size
+
+
+def run_bench(binary, args, timeout=120):
+    out = run([str(binary)] + [str(a) for a in args], timeout=timeout).strip().split()
+    if len(out) < 4:
+        raise RuntimeError(f"bad bench output from {binary}: {out}")
+    return int(out[3])
+
+
+def bench_case(conform, fast, case, rounds):
+    def one(binary, args):
+        return run_bench(binary, args)
+
+    # Probe and calibrate on conform (same order of magnitude for both).
+    probe = 5
+    t0 = one(conform, [case, probe])
+    ns_probe = max(t0 / probe, 1.0)
+    iters = max(1, min(2_000_000, int((TARGET_NS * 1.25) / ns_probe)))
+    for binary, args in ((conform, [case, iters]), (fast, ["fast_qr", case, iters])):
+        one(binary, args)  # warmup
+    samples = {conform: [], fast: []}
+    for r in range(rounds):
+        jobs = [(conform, [case, iters]), (fast, ["fast_qr", case, iters])]
+        if r % 2:
+            jobs.reverse()
+        for binary, args in jobs:
+            total = one(binary, args)
+            samples[binary].append(total / iters)
+    return statistics.median(samples[conform]), statistics.median(samples[fast])
+
+
+def run_rss(binary, args):
+    p = subprocess.Popen(
+        [str(binary)] + [str(a) for a in args],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    peak = 0
+    try:
+        while True:
+            try:
+                with open(f"/proc/{p.pid}/status") as f:
+                    for line in f:
+                        if line.startswith("VmHWM:"):
+                            peak = max(peak, int(line.split()[1]))
+                            break
+            except OSError:
+                pass
+            if p.poll() is not None:
+                break
+            time.sleep(0.0005)
+    finally:
+        rc = p.wait()
+    if rc != 0:
+        raise RuntimeError(f"rss probe failed: {binary} {args}")
+    return peak / 1024.0
+
+
+def hx(s):
+    b = s.encode()
+    return b.hex() if b else "."
+
+
+def opt(v, f):
+    return "-" if v is None else f(v)
+
+
+def line_of(c):
+    inp = c.get("input", b"fast_qr bench")
+    a = [
+        inp.hex() if inp else ".",
+        c.get("ecl", "M"),
+        str(c.get("version", "-")) if c.get("version") is not None else "-",
+        c.get("mode", "-"),
+        str(c.get("mask", "-")),
+        opt(c.get("margin", 4), str),
+        hx(c.get("mod", "#000000")),
+        hx(c.get("bg", "#ffffff")),
+        c.get("shapes_s", "-"),
+        opt(c.get("image"), hx),
+        hx(c.get("image_bg", "#ffffff")),
+        c.get("image_shape", "S"),
+        opt(c.get("size"), lambda v: repr(float(v))),
+        opt(c.get("gap"), lambda v: repr(float(v))),
+        opt(c.get("pos"), lambda v: f"{repr(float(v[0]))},{repr(float(v[1]))}"),
+        opt(c.get("fitw"), str),
+        opt(c.get("fith"), str),
+    ]
+    return " ".join(a)
+
+
+def svg_line_of(c):
+    return " ".join(line_of(c).split(" ")[:15])
+
+
+PNG_CASES = [
+    ("v1 default", dict(input=b"fast_qr bench", ecl="M", version=1)),
+    ("v3 default", dict(input=b"fast_qr bench", ecl="M", version=3)),
+    ("v10 default", dict(input=b"fast_qr bench", ecl="M", version=10)),
+    ("v40 default", dict(input=b"fast_qr bench", ecl="M", version=40)),
+    ("Q default", dict(input=b"fast_qr bench", ecl="Q")),
+    ("trans bg+mod", dict(input=b"fast_qr bench", ecl="Q", mod="#abcdef", bg="#11223380")),
+    ("circle", dict(input=b"fast_qr bench", ecl="Q", shapes_s="1")),
+    ("diamond trans", dict(input=b"fast_qr bench", ecl="Q", shapes_s="5", bg="#ffffff00", mod="#123456")),
+    ("layered", dict(input=b"fast_qr bench", ecl="Q", shapes_s="0:" + hx("#ff0000") + ",1:" + hx("#0000ff80"))),
+    ("rounded", dict(input=b"fast_qr bench", ecl="Q", shapes_s="2")),
+    ("fit 800x1000", dict(input=b"https://example.com/", ecl="H", fitw=800, fith=1000)),
+    ("circle 200", dict(input=b"https://example.com/", ecl="H", shapes_s="1", fitw=200)),
+]
+
+SPEED_CASES = [
+    "v1", "v3", "v10", "v25", "v40", "full-v40", "payload", "numeric",
+    "alphanumeric", "render-svg-square-v3", "render-png-v3", "render-pixmap-v3",
+]
+
+
+def main():
+    args = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    args.add_argument("--bqr", type=pathlib.Path, default=HERE.parent / "blood-qr")
+    bqr = args.parse_args().bqr.resolve()
+    if not (bqr / "bqr" / "package.blood").exists():
+        sys.exit(f"no bqr checkout at {bqr}")
+    version, commit = describe(bqr)
+
+    WORK.mkdir(exist_ok=True)
+    work = WORK
+    print("building...", file=sys.stderr)
+    src = stage(bqr)
+    run([find_blood(), "pkg", "fetch"], cwd=src)
+    conform = build_blood(src, "conform.main", "conform.bin")
+    bqr_minimal = build_blood(src, "app.minimal", "bqr-minimal.bin")
+    fast = build_fast_qr()
+
+    load = os.getloadavg()[0]
+    if load > 1.0:
+        print(f"warning: load average is {load:.1f}; timings will be noisy", file=sys.stderr)
+
+    emit(f"# bqr {version} benchmark (against fast_qr 0.15.0)")
+    emit()
+    emit(f"rounds={ROUNDS}, target={TARGET_NS / 1e6:g} ms per sample; medians of per-iteration ns; {cpu_name()}, {platform.system()}")
+    emit()
+    emit(f"bqr commit {commit}; load average at start {load:.1f}")
+    emit()
+    emit("## Speed")
+    emit()
+    emit("| case | bqr ns/op | fast_qr ns/op | ratio |")
+    emit("|---|---:|---:|---:|")
+    for case in SPEED_CASES:
+        a, b = bench_case(conform, fast["bench"], case, ROUNDS)
+        emit(f"| {case} | {a:.1f} | {b:.1f} | {a / b:.3f} |")
+
+    emit()
+    emit("## Peak memory")
+    emit()
+    emit("| case | bqr MiB | fast_qr MiB |")
+    emit("|---|---:|---:|")
+    for case, bi, fi in (("full-v40", 2000, 30), ("render-png-v40", 200, 100)):
+        a = run_rss(conform, [case, bi])
+        b = run_rss(fast["bench"], ["fast_qr", case, fi])
+        emit(f"| {case} | {a:.1f} | {b:.1f} |")
+
+    emit()
+    emit("## Binary size (stripped minimal encode program)")
+    emit()
+    emit("| program | bytes |")
+    emit("|---|---:|")
+    bqr_sz = stripped_size(bqr_minimal, work)
+    fast_sz = stripped_size(fast["minimal"], work)
+    emit(f"| bqr | {bqr_sz} |")
+    emit(f"| fast_qr | {fast_sz} |")
+
+    png_req = "".join("pngsize " + line_of(c) + "\n" for _, c in PNG_CASES)
+    svg_req = "".join("svg " + svg_line_of(c) + "\n" for _, c in PNG_CASES)
+    b_png = run([str(conform)], input_text=png_req).splitlines()
+    f_png = run([str(fast["oracle"])], input_text=png_req).splitlines()
+    b_svg = run([str(conform)], input_text=svg_req).splitlines()
+    f_svg = run([str(fast["oracle"])], input_text=svg_req).splitlines()
+    emit()
+    emit("## PNG size")
+    emit()
+    emit("| case | bqr bytes | fast_qr bytes | ratio |")
+    emit("|---|---:|---:|---:|")
+    for (name, _), a, b in zip(PNG_CASES, b_png, f_png):
+        if not (a.startswith("ok ") and b.startswith("ok ")):
+            emit(f"| {name} | {a} | {b} | - |")
+            continue
+        av, bv = int(a.split()[1]), int(b.split()[1])
+        emit(f"| {name} | {av} | {bv} | {av / bv:.3f} |")
+    emit()
+    emit("## SVG size")
+    emit()
+    emit("| case | bqr bytes | fast_qr bytes | ratio |")
+    emit("|---|---:|---:|---:|")
+    for (name, _), a, b in zip(PNG_CASES, b_svg, f_svg):
+        av = (len(a.split()[1]) // 2) if a.startswith("ok ") else -1
+        bv = (len(b.split()[1]) // 2) if b.startswith("ok ") else -1
+        if av < 0 or bv < 0:
+            emit(f"| {name} | {a} | {b} | - |")
+            continue
+        emit(f"| {name} | {av} | {bv} | {av / bv:.3f} |")
+    out = HERE / "results" / f"{version}-{commit}.md"
+    out.write_text("\n".join(OUT_LINES) + "\n")
+    print(f"saved {out}", file=sys.stderr)
+
+
+if __name__ == "__main__":
+    main()
