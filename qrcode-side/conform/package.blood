@@ -1,0 +1,12 @@
+/// The bqr side of `../../benchmark-qrcode`.
+Package {
+    name: "qrside"
+    version: "0.1.0"
+    src: "."
+    entry: "qrside.main"
+    caps: [.Clock, .Env, .Fs, .Stdio]
+    deps: [
+        Dep { name: "bqr", caps: [] }
+        Dep { name: "bqr.image", caps: [] }
+    ]
+}

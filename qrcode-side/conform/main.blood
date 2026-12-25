@@ -1,0 +1,99 @@
+namespace qrside
+
+// `<op> <input-hex> <ecl> <version> <mask> <scale> <iterations|path>`
+// Version 0 and mask `-` leave the choice to bqr.
+
+priv fn number(s: str, otherwise: u64) -> u64 {
+    (try std.text.parse_u64(s)).ok() ?? otherwise
+}
+
+priv fn image_options(q: bqr.QrCode, scale: u64) -> bqr.image.Options {
+    bqr.image.Options.default().with_fit_width((q.size() + 8u64) * scale)
+}
+
+priv fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Clock, std.sys.Fs } {
+    let op: str = args[0].clone()
+    let input: Vec<u8> = match (try { std.enc.hex_decode_vec(args[1])? }) {
+        .Ok(v) => move v,
+        .Err(_) => return 2u8,
+    }
+    let o = bqr.Options {}
+    o.ecl = if args[2] == "L" { .Some(.L) } else if args[2] == "M" { .Some(.M) } else if args[2] == "Q" { .Some(.Q) } else { .Some(.H) }
+    o.version = bqr.Version.from_number(number(args[3], 0u64))
+    o.mask = bqr.Mask.from_number(number(args[4], 99u64))
+    let scale: u64 = number(args[5], 1u64)
+    let q = match (try { bqr.encode(input, o)? }) {
+        .Ok(code) => code,
+        .Err(_) => return 3u8,
+    }
+    if op == "dump" {
+        let bits: std.bytes.Bytes = std.bytes.Bytes.new()
+        for y in 0..q.size() {
+            for x in 0..q.size() { bits.push_str(if q.is_dark(y, x) { "1" } else { "0" }) }
+        }
+        let text: Vec<u8> = bits.into_vec()
+        let mode: str = match q.mode { .Numeric => "N", .Alphanumeric => "A", .Byte => "B" }
+        let matrix = match (try { std.text.from_utf8(text)? }) {
+            .Ok(t) => move t,
+            .Err(_) => return 4u8,
+        }
+        let line: str = "${q.version.number()} ${q.size()} $matrix $mode ${q.mask.number()}\n"
+        if (try { std.sys.Stdio.write_out(line)? }) is .Err(_) { return 1u8 }
+        return 0u8
+    }
+    if op == "write-svg" {
+        let svg: str = bqr.to_svg(q, bqr.SvgOptions.default())
+        if (try { std.sys.Fs.write(args[6], std.bytes.of_str(svg))? }) is .Err(_) { return 1u8 }
+        return 0u8
+    }
+    if op == "write-png" {
+        let png = match (try { bqr.image.to_png(q, image_options(q, scale))? }) {
+            .Ok(p) => move p,
+            .Err(_) => return 5u8,
+        }
+        if (try { std.sys.Fs.write(args[6], png.into_vec())? }) is .Err(_) { return 1u8 }
+        return 0u8
+    }
+    let n: u64 = number(args[6], 1u64)
+    let warm: u64 = n / 10u64 + 1u64
+    let svg_options: bqr.SvgOptions = bqr.SvgOptions.default()
+    let img_options: bqr.image.Options = image_options(q, scale)
+    let sum: u64 = 0
+    let start: u64 = 0
+    for i in 0..warm + n {
+        if i == warm { start = std.sys.Clock.now() }
+        if op == "enc" {
+            input[0] = std.u8.black_box(input[0])
+            if (try { bqr.encode(input, o)? }).ok() is .Some(c) {
+                sum ^= std.u64.black_box(c.row_word(i % c.size(), 0))
+            }
+        } else if op == "svg" {
+            let s: str = bqr.to_svg(q, svg_options)
+            sum ^= std.u64.black_box(s.byte(s.len() - 1).to_u64() ^ s.len())
+        } else if op == "pixmap" {
+            let p = match (try { bqr.image.to_pixmap(q, img_options)? }) {
+                .Ok(p) => move p,
+                .Err(_) => return 5u8,
+            }
+            sum ^= std.u64.black_box(p.pixels.len())
+        } else if op == "png" {
+            let png = match (try { bqr.image.to_png(q, img_options)? }) {
+                .Ok(p) => move p,
+                .Err(_) => return 5u8,
+            }
+            sum ^= std.u64.black_box(png.len())
+        } else {
+            return 2u8
+        }
+    }
+    let spent: u64 = std.sys.Clock.now() - start
+    let line: str = "$spent ${sum & 1}\n"
+    if (try { std.sys.Stdio.write_out(line)? }) is .Err(_) { return 1u8 }
+    0u8
+}
+
+fn main() -> u8 needs { std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.sys.Env } {
+    let args: Vec<str> = std.os.args()
+    if args.len() != 7u64 { return 2u8 }
+    run(args)
+}

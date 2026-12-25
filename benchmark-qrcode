@@ -1,0 +1,334 @@
+#!/usr/bin/env python3
+"""Benchmark bqr against the qrcode crate 0.15.0.
+
+    ./benchmark-qrcode                  # the checkout at ../blood-qr
+    ./benchmark-qrcode --bqr PATH       # any other bqr checkout
+
+Prints the tables and saves them to results/qrcode-0.15.0-bqr-<version>-<commit>.md.
+BENCH_ROUNDS sets the timing rounds (default 31). Run on a quiet machine.
+"""
+import argparse
+import importlib.machinery
+import importlib.util
+import os
+import pathlib
+import platform
+import shutil
+import statistics
+import subprocess
+import sys
+
+HERE = pathlib.Path(__file__).resolve().parent
+sys.dont_write_bytecode = True
+_loader = importlib.machinery.SourceFileLoader("base", str(HERE / "benchmark"))
+base = importlib.util.module_from_spec(importlib.util.spec_from_loader("base", _loader))
+_loader.exec_module(base)
+
+# A separate work directory, so the fast_qr build is left alone.
+WORK = base.WORK = HERE / ".work" / "qrcode"
+SIDE = HERE / "qrcode-side"
+ROUNDS = int(os.environ.get("BENCH_ROUNDS", "31"))
+TARGET_NS = 20_000_000
+emit, run = base.emit, base.run
+
+FB = b"fast_qr bench"
+PAYLOAD = b"bench:1:http://192.0.2.200:30000#0042"
+
+
+def cycle(unit, n):
+    return (unit * (n // len(unit) + 1))[:n]
+
+
+# name, input, ECL, forced version (0: smallest)
+ENCODE_CASES = [
+    ("v1 byte M", FB, "M", 1),
+    ("v3 byte M", FB, "M", 3),
+    ("v10 byte L", FB, "L", 10),
+    ("v10 byte M", FB, "M", 10),
+    ("v10 byte Q", FB, "Q", 10),
+    ("v10 byte H", FB, "H", 10),
+    ("v25 byte M", FB, "M", 25),
+    ("v40 byte M", FB, "M", 40),
+    ("2300 bytes", b"a" * 2300, "M", 0),
+    ("URL 37 bytes", PAYLOAD, "M", 0),
+    ("1000 digits", cycle(b"1234567890", 1000), "M", 0),
+    ("1000 alphanumeric", cycle(b"ALPHANUMERIC", 1000), "M", 0),
+]
+RENDER_VERSIONS = [3, 10, 40]
+SCALES = [1, 8]
+
+
+def build_rust():
+    target = WORK / "target"
+    crate = SIDE / "rust"
+    build = ["cargo", "build", "--release", "--locked"]
+    if shutil.which("cargo"):
+        p = subprocess.run(build, cwd=str(crate), env=dict(os.environ, CARGO_TARGET_DIR=str(target)))
+    elif shutil.which("docker"):
+        p = subprocess.run([
+            "docker", "run", "--rm", "--log-driver", "none",
+            "--user", f"{os.getuid()}:{os.getgid()}",
+            "-v", f"{HERE}:{HERE}", "-w", str(crate),
+            "-e", f"CARGO_TARGET_DIR={target}",
+            "-e", f"CARGO_HOME={HERE / '.work' / 'cargo-home'}",
+            "rust:1.88-slim",
+        ] + build)
+    else:
+        sys.exit("need cargo or docker to build the qrcode side")
+    if p.returncode != 0:
+        sys.exit("qrcode build failed")
+    return {n: target / "release" / n for n in ("bench", "check", "minimal", "empty")}
+
+
+def build_blood(bqr):
+    src = base.stage(bqr)
+    shutil.copytree(SIDE / "conform", src / "qrside", ignore=shutil.ignore_patterns(".blood"))
+    workspace = (src / "workspace.blood").read_text()
+    (src / "workspace.blood").write_text(workspace.replace('"conform"]', '"conform", "qrside"]'))
+    (src / "empty.blood").write_text("namespace app.empty\n\npub fn main() -> u8 { std.u64.black_box(0u64).to_u8() }\n")
+    shutil.move(src / "empty.blood", src / "examples" / "empty.blood")
+    run([base.find_blood(), "pkg", "fetch"], cwd=src)
+    return (base.build_blood(src, "qrside.main", "qrside.bin"),
+            base.build_blood(src, "app.minimal", "bqr-minimal.bin"),
+            base.build_blood(src, "app.empty", "bqr-empty.bin"))
+
+
+class Case:
+    """One input: what each library makes of it, checked before timing."""
+
+    def __init__(self, tools, name, data, ecl, forced):
+        self.name, self.data, self.ecl, self.forced = name, data, ecl, forced
+        blood, rust, check = tools
+        h = data.hex()
+        v, size, bits, mode, mask = run([blood, "dump", h, ecl, str(forced), "-", "1", "-"]).split()
+        self.version, self.size, self.mode, self.mask = int(v), int(size), mode, int(mask)
+        out = {}
+        for kind, version in (("pinned", self.version), ("auto", forced)):
+            qv, qsize, qbits, plan = run(
+                [rust, f"dump-{kind}", h, ecl, str(version), mode, "1", "-"]).split()
+            dv, decl, dmask, ddata = run([check, "matrix", qsize, qbits]).split()[:4]
+            assert (int(dv), decl, ddata) == (int(qv), ecl, h), f"{name}: qrcode {kind} does not decode"
+            out[kind] = (int(qv), int(dmask), qbits, plan)
+        dv, decl, dmask, ddata = run([check, "matrix", size, bits]).split()[:4]
+        assert (int(dv), decl, int(dmask), ddata) == (self.version, ecl, self.mask, h), f"{name}: bqr does not decode"
+        assert out["pinned"][0] == self.version, f"{name}: versions differ"
+        self.q_mask, q_bits = out["pinned"][1], out["pinned"][2]
+        self.auto_version, self.auto_mask, _, self.plan = out["auto"]
+        # With qrcode's mask forced, bqr must give qrcode's matrix exactly.
+        same = run([blood, "dump", h, ecl, str(self.version), str(self.q_mask), "1", "-"]).split()[2]
+        assert same == q_bits, f"{name}: matrices differ beyond the mask"
+
+
+def sample(argv):
+    return int(run(argv, timeout=300).split()[0])
+
+
+def timed(jobs):
+    """jobs: label -> (argv without the count). Interleaved, order rotating."""
+    iters = {}
+    for k, argv in jobs.items():
+        n = 1
+        while True:
+            t = sample(argv + [str(n)])
+            if t >= 2_000_000 or n >= 2_000_000:
+                break
+            n *= 4
+        iters[k] = max(1, min(2_000_000, int(TARGET_NS * n / max(t, 1))))
+    got = {k: [] for k in jobs}
+    keys = list(jobs)
+    for r in range(ROUNDS):
+        turn = r % len(keys)
+        order = keys[turn:] + keys[:turn]
+        if (r // len(keys)) % 2:
+            order.reverse()
+        for k in order:
+            got[k].append(sample(jobs[k] + [str(iters[k])]) / iters[k])
+    return got
+
+
+def summary(xs):
+    q1, med, q3 = statistics.quantiles(xs, n=4)
+    return med, (q3 - q1) / med * 100, min(xs)
+
+
+def fmt(ns):
+    return f"{ns:.0f}" if ns >= 1000 else f"{ns:.1f}"
+
+
+def load():
+    return "{:.2f} {:.2f} {:.2f}".format(*os.getloadavg())
+
+
+def main():
+    args = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    args.add_argument("--bqr", type=pathlib.Path, default=HERE.parent / "blood-qr")
+    bqr = args.parse_args().bqr.resolve()
+    if not (bqr / "bqr" / "package.blood").exists():
+        sys.exit(f"no bqr checkout at {bqr}")
+    version, commit = base.describe(bqr)
+    WORK.mkdir(parents=True, exist_ok=True)
+    print("building...", file=sys.stderr)
+    blood, bqr_min, bqr_empty = build_blood(bqr)
+    r = build_rust()
+    rust, check = str(r["bench"]), str(r["check"])
+    blood = str(blood)
+    tools = (blood, rust, check)
+
+    start_load = load()
+    emit(f"# bqr {version} benchmark (against qrcode 0.15.0)")
+    emit()
+    emit(f"bqr commit {commit}; {base.cpu_name()}, {platform.system()}, {os.cpu_count()} threads; "
+         f"rounds={ROUNDS}, {TARGET_NS / 1e6:g} ms per sample, sides interleaved. "
+         f"Load average (1, 5, 15 min) at start: {start_load}.")
+
+    cases = [Case(tools, *c) for c in ENCODE_CASES]
+    emit()
+    emit("## What each library produced")
+    emit()
+    emit("Every code was decoded with rqrr and matched the input, version and ECL. "
+         "With qrcode's mask forced, bqr gives the single-segment qrcode matrix module for module.")
+    emit()
+    emit("| case | version bqr / qrcode pinned / auto | mask bqr / pinned / auto | qrcode auto segments |")
+    emit("|---|---|---|---|")
+    for c in cases:
+        emit(f"| {c.name} | {c.version} / {c.version} / {c.auto_version} | "
+             f"{c.mask} / {c.q_mask} / {c.auto_mask} | {c.plan} |")
+
+    emit()
+    emit("## Encode time")
+    emit()
+    emit("Median ns per code; IQR as % of median in brackets. *pinned*: one segment in the same mode and "
+         "version as bqr. *auto*: qrcode's default API, with its own segmentation. All choose the mask "
+         "themselves. A ratio below 1 means bqr is faster.")
+    emit()
+    emit("| case | bqr | qrcode pinned | qrcode auto | bqr / pinned | bqr / auto | bqr / pinned (fastest samples) |")
+    emit("|---|---:|---:|---:|---:|---:|---:|")
+    for c in cases:
+        h = c.data.hex()
+        got = timed({
+            "bqr": [blood, "enc", h, c.ecl, str(c.forced), "-", "1"],
+            "pinned": [rust, "enc-pinned", h, c.ecl, str(c.version), c.mode, "1"],
+            "auto": [rust, "enc-auto", h, c.ecl, str(c.forced), c.mode, "1"],
+        })
+        b, p, a = (summary(got[k]) for k in ("bqr", "pinned", "auto"))
+        emit(f"| {c.name} | {fmt(b[0])} ({b[1]:.0f}%) | {fmt(p[0])} ({p[1]:.0f}%) | {fmt(a[0])} ({a[1]:.0f}%) | "
+             f"{b[0] / p[0]:.3f} | {b[0] / a[0]:.3f} | {b[2] / p[2]:.3f} |")
+        print(f"timed {c.name}", file=sys.stderr)
+
+    renders = [Case(tools, f"v{v}", FB, "M", v) for v in RENDER_VERSIONS]
+    files = WORK / "files"
+    files.mkdir(exist_ok=True)
+
+    def argv_of(c, scale):
+        h = c.data.hex()
+        return ([blood, None, h, c.ecl, str(c.version), str(c.q_mask), str(scale)],
+                [rust, None, h, c.ecl, str(c.version), c.mode, str(scale)])
+
+    def with_op(argv, op):
+        return [argv[0], op] + argv[2:]
+
+    # Output files first: decoded, pixel-compared and measured.
+    png_rows, svg_rows = [], []
+    for c in renders:
+        for scale in SCALES:
+            b, q = argv_of(c, scale)
+            px = (c.size + 8) * scale
+            paths = {k: files / f"{c.name}-{scale}-{k}" for k in ("b.png", "q.png", "best.png", "b.svg", "q.svg")}
+            run(with_op(b, "write-png") + [str(paths["b.png"])])
+            run(with_op(q, "write-png") + [str(paths["q.png"])])
+            run(with_op(q, "write-png-best") + [str(paths["best.png"])])
+            run(with_op(b, "write-svg") + [str(paths["b.svg"])])
+            run(with_op(q, "write-svg") + [str(paths["q.svg"])])
+            seen = []
+            for k, path in paths.items():
+                extra = [str(px)] if k.endswith("svg") else []
+                out = run([check, k.split(".")[-1], str(path)] + extra).split()
+                assert out[:4] == [str(c.version), c.ecl, str(c.q_mask), c.data.hex()], f"{path}: {out[:3]}"
+                assert out[4:6] == [str(px), str(px)], f"{path}: size {out[4:6]}"
+                seen.append(out[6])
+            assert len(set(seen)) == 1, f"{c.name} x{scale}: pixels differ"
+            n = {k: path.stat().st_size for k, path in paths.items()}
+            png_rows.append(f"| {c.name}, {px} px | {n['b.png']} | {n['q.png']} | {n['b.png'] / n['q.png']:.3f} | "
+                            f"{n['best.png']} | {n['b.png'] / n['best.png']:.3f} |")
+            svg_rows.append(f"| {c.name}, qrcode at {scale} px/module | {n['b.svg']} | {n['q.svg']} | "
+                            f"{n['b.svg'] / n['q.svg']:.3f} |")
+
+    emit()
+    emit("## Drawing time")
+    emit()
+    emit("Both draw the same matrix (bqr is given qrcode's mask) from an already encoded code, 4-module quiet "
+         "zone, black on white. Pixmap: RGBA8 on both sides. PNG: bqr writes 1-bit indexed; qrcode renders "
+         "8-bit grey and the `image` crate encodes it with default settings. SVG: bqr's has module "
+         "coordinates and no pixel size; qrcode's has pixel coordinates at the scale shown. "
+         "All decoded files gave identical pixels.")
+    emit()
+    emit("| case | bqr ns | qrcode ns | ratio | ratio (fastest samples) |")
+    emit("|---|---:|---:|---:|---:|")
+    for op in ("svg", "pixmap", "png"):
+        for c in renders:
+            for scale in SCALES:
+                b, q = argv_of(c, scale)
+                got = timed({"bqr": with_op(b, op), "q": with_op(q, op)})
+                x, y = summary(got["bqr"]), summary(got["q"])
+                emit(f"| {op} {c.name}, {(c.size + 8) * scale} px | {fmt(x[0])} ({x[1]:.0f}%) | "
+                     f"{fmt(y[0])} ({y[1]:.0f}%) | {x[0] / y[0]:.3f} | {x[2] / y[2]:.3f} |")
+                print(f"timed {op} {c.name} x{scale}", file=sys.stderr)
+
+    emit()
+    emit("## PNG size (bytes)")
+    emit()
+    emit("| case | bqr | qrcode + image default | ratio | qrcode + image best | ratio |")
+    emit("|---|---:|---:|---:|---:|---:|")
+    for row in png_rows:
+        emit(row)
+    emit()
+    emit("## SVG size (bytes)")
+    emit()
+    emit("| case | bqr | qrcode | ratio |")
+    emit("|---|---:|---:|---:|")
+    for row in svg_rows:
+        emit(row)
+
+    emit()
+    emit("## Peak memory (MiB, median of 5 runs)")
+    emit()
+    emit("| case | bqr | qrcode | ratio |")
+    emit("|---|---:|---:|---:|")
+    big = Case(tools, "2300 bytes", b"a" * 2300, "M", 0)
+    v40 = renders[-1]
+
+    def peak(argv):
+        return statistics.median(base.run_rss(argv[0], argv[1:]) for _ in range(5))
+
+    jobs = [("encode 2300 bytes, pinned",
+             [blood, "enc", big.data.hex(), "M", "0", "-", "1", "5000"],
+             [rust, "enc-pinned", big.data.hex(), "M", "40", "B", "1", "200"])]
+    jobs.append(("encode 2300 bytes, auto", jobs[0][1],
+                 [rust, "enc-auto", big.data.hex(), "M", "0", "B", "1", "200"]))
+    for op in ("pixmap", "png", "svg"):
+        for scale in SCALES:
+            b, q = argv_of(v40, scale)
+            jobs.append((f"{op} v40, {(v40.size + 8) * scale} px",
+                         with_op(b, op) + ["200"], with_op(q, op) + ["100"]))
+    for name, b, q in jobs:
+        x, y = peak(b), peak(q)
+        emit(f"| {name} | {x:.1f} | {y:.1f} | {x / y:.2f} |")
+
+    emit()
+    emit("## Binary size (stripped, bytes)")
+    emit()
+    emit("| program | bqr | qrcode | ratio |")
+    emit("|---|---:|---:|---:|")
+    for name, b, q in (("minimal encode", bqr_min, r["minimal"]), ("empty program", bqr_empty, r["empty"])):
+        x, y = base.stripped_size(b, WORK), base.stripped_size(q, WORK)
+        emit(f"| {name} | {x} | {y} | {x / y:.3f} |")
+
+    emit()
+    emit(f"Load average (1, 5, 15 min) at end: {load()}.")
+    out = HERE / "results" / f"qrcode-0.15.0-bqr-{version}-{commit}.md"
+    out.write_text("\n".join(base.OUT_LINES) + "\n")
+    print(f"saved {out}", file=sys.stderr)
+
+
+if __name__ == "__main__":
+    main()

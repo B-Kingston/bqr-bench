@@ -1,0 +1,21 @@
+[package]
+name = "qrcode-side"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+qrcode = { version = "=0.15.0", default-features = false, features = ["std", "image", "svg"] }
+# The raster type qrcode renders into; `png` is the encoder its users save with.
+image = { version = "=0.25.10", default-features = false, features = ["png"] }
+# Used only by `check`, which validates both libraries' output.
+resvg = "=0.45.1"
+rqrr = "=0.9.3"
+sha2 = "0.10"
+
+# The same profile as ../../oracle, which builds the fast_qr side.
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
