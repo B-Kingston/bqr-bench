@@ -181,7 +181,7 @@ def main():
     emit()
     emit(f"bqr commit {commit}; {base.cpu_name()}, {platform.system()}, {os.cpu_count()} threads; "
          f"rounds={ROUNDS}, {TARGET_NS / 1e6:g} ms per sample, sides interleaved. "
-         f"Load average (1, 5, 15 min) at start: {start_load}.")
+         f"Load average (1, 5, 15 min) at start: {start_load}. Built for {base.cpu_target()}.")
 
     cases = [Case(tools, *c) for c in ENCODE_CASES]
     emit()
@@ -323,7 +323,7 @@ def main():
 
     emit()
     emit(f"Load average (1, 5, 15 min) at end: {load()}.")
-    out = HERE / "results" / f"qrcode-0.15.0-bqr-{version}-{commit}.md"
+    out = HERE / "results" / f"qrcode-0.15.0-bqr-{version}-{commit}{base.platform_suffix()}.md"
     out.write_text("\n".join(base.OUT_LINES) + "\n")
     print(f"saved {out}", file=sys.stderr)
 

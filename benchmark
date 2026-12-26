@@ -129,7 +129,12 @@ def describe(bqr):
     return version, commit + ("-dirty" if changes.strip() else "")
 
 
+MACOS = platform.system() == "Darwin"
+
+
 def cpu_name():
+    if MACOS:
+        return run(["sysctl", "-n", "machdep.cpu.brand_string"]).strip()
     try:
         for line in pathlib.Path("/proc/cpuinfo").read_text().splitlines():
             if line.startswith("model name"):
@@ -139,11 +144,31 @@ def cpu_name():
     return "unknown CPU"
 
 
+def cpu_target():
+    """What both sides are compiled for: Blood's default, matched by the Rust side."""
+    machine = platform.machine()
+    if machine == "x86_64":
+        return "x86-64-v3"
+    if MACOS and machine == "arm64":
+        return "apple-m1"
+    return f"the default {machine} target"
+
+
+def platform_suffix():
+    """Keeps runs from other platforms from overwriting the x86-64 Linux ones."""
+    if platform.system() == "Linux" and platform.machine() == "x86_64":
+        return ""
+    system = "macos" if MACOS else platform.system().lower()
+    return f"-{system}-{platform.machine()}"
+
+
 def stripped_size(path, work):
     if shutil.which("strip"):
         copy = work / (path.name + ".stripped")
         shutil.copy2(path, copy)
-        subprocess.run(["strip", "-s", str(copy)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        # -s means something else to Apple's strip.
+        flags = [] if MACOS else ["-s"]
+        subprocess.run(["strip", *flags, str(copy)], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         return copy.stat().st_size
     return path.stat().st_size
 
@@ -178,11 +203,19 @@ def bench_case(conform, fast, case, rounds):
 
 
 def run_rss(binary, args):
+    """Peak resident memory in MiB."""
     p = subprocess.Popen(
         [str(binary)] + [str(a) for a in args],
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
     )
+    if MACOS:
+        # No /proc; the kernel reports the peak itself, in bytes.
+        _, status, usage = os.wait4(p.pid, 0)
+        p.returncode = os.waitstatus_to_exitcode(status)
+        if p.returncode != 0:
+            raise RuntimeError(f"rss probe failed: {binary} {args}")
+        return usage.ru_maxrss / (1024.0 * 1024.0)
     peak = 0
     try:
         while True:
@@ -288,7 +321,7 @@ def main():
     emit()
     emit(f"rounds={ROUNDS}, target={TARGET_NS / 1e6:g} ms per sample; medians of per-iteration ns; {cpu_name()}, {platform.system()}")
     emit()
-    emit(f"bqr commit {commit}; load average at start {load:.1f}")
+    emit(f"bqr commit {commit}; load average at start {load:.1f}; built for {cpu_target()}")
     emit()
     emit("## Speed")
     emit()
@@ -349,7 +382,7 @@ def main():
             emit(f"| {name} | {a} | {b} | - |")
             continue
         emit(f"| {name} | {av} | {bv} | {av / bv:.3f} |")
-    out = HERE / "results" / f"{version}-{commit}.md"
+    out = HERE / "results" / f"{version}-{commit}{platform_suffix()}.md"
     out.write_text("\n".join(OUT_LINES) + "\n")
     print(f"saved {out}", file=sys.stderr)
 

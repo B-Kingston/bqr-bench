@@ -1,0 +1,202 @@
+#!/usr/bin/env python3
+"""Compare bqr's output with fast_qr 0.15.0 on many random requests.
+
+    ./differential                  # the checkout at ../blood-qr
+    ./differential --bqr PATH       # any other bqr checkout
+    ./differential --seed N         # a different set of requests
+
+Both programs get the same requests (conform/PROTOCOL.md) and their answers are
+compared byte for byte: matrices, terminal text, SVG and rendered pixels.
+Exits 1 on any difference and lists them in .work/differential-<seed>.txt.
+"""
+import argparse
+import collections
+import concurrent.futures
+import importlib.machinery
+import importlib.util
+import os
+import pathlib
+import random
+import subprocess
+import sys
+import time
+
+HERE = pathlib.Path(__file__).resolve().parent
+sys.dont_write_bytecode = True
+_loader = importlib.machinery.SourceFileLoader("base", str(HERE / "benchmark"))
+base = importlib.util.module_from_spec(importlib.util.spec_from_loader("base", _loader))
+_loader.exec_module(base)
+
+WORK = base.WORK
+BQR = WORK / "conform.bin"
+FAST = WORK / "oracle-target" / "release" / "oracle"
+ALNUM = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ $%*+-./:"
+SIZES = {"qr": (200_000, 500), "text": (20_000, 500), "svg": (60_000, 500), "png": (20_000, 100)}
+
+
+def hx(data):
+    return data.hex() if data else "."
+
+
+def payload(r):
+    pick = r.random()
+    n = r.randint(0, 100) if pick < 0.6 else r.randint(101, 1000) if pick < 0.9 else r.randint(1001, 7200)
+    kind = r.choice("NABB")
+    if kind == "N":
+        return bytes(r.choices(b"0123456789", k=n))
+    if kind == "A":
+        return bytes(r.choices(ALNUM, k=n))
+    return r.randbytes(n)
+
+
+def common(r, data):
+    return [hx(data), r.choice("LMQH-"),
+            str(r.randint(1, 40)) if r.random() < 0.3 else "-",
+            r.choice("NAB") if r.random() < 0.3 else "-",
+            str(r.randint(0, 7)) if r.random() < 0.3 else "-"]
+
+
+def colour(r):
+    return "#" + "".join(r.choices("0123456789abcdef", k=r.choice((6, 8))))
+
+
+def text_field(r):
+    chars = "abcXYZ019 #/:;,.=?&<>\"'%()-_é✓"
+    return hx("".join(r.choices(chars, k=r.randint(0, 40))).encode())
+
+
+def shapes(r, colours):
+    if r.random() < 0.4:
+        return "-"
+    items = []
+    for _ in range(r.randint(1, 3)):
+        item = str(r.randint(0, 5))
+        if r.random() < 0.5:
+            item += ":" + colours()
+        items.append(item)
+    return ",".join(items)
+
+
+def number(r):
+    return r.choice(["0", "1", "-1", "2.5", "1000000", "1e-9", repr(round(r.uniform(-50, 200), r.randint(0, 6)))])
+
+
+def request(r, command):
+    # Rendering cases keep inputs short, so most of them produce a picture.
+    if command in ("qr", "text"):
+        fields = common(r, payload(r))
+    else:
+        data = payload(r)[: r.choice((10, 40, 100, 300))]
+        fields = common(r, data)
+    if command == "text":
+        fields.append(r.choice(("unicode", "ascii")))
+    elif command == "svg":
+        any_colour = lambda: text_field(r)
+        maybe = lambda make, p=0.3: make() if r.random() < p else "-"
+        fields += [
+            maybe(lambda: str(r.choice((0, 1, 2, 7, 100, 1000000)))),
+            maybe(any_colour), maybe(any_colour), shapes(r, any_colour),
+            maybe(any_colour), maybe(any_colour), maybe(lambda: r.choice("SCR")),
+            maybe(lambda: number(r)), maybe(lambda: number(r)),
+            maybe(lambda: number(r) + "," + number(r)),
+        ]
+    elif command == "png":
+        hex_colour = lambda: hx(colour(r).encode())
+        fields += [
+            str(r.randint(0, 8)) if r.random() < 0.4 else "-",
+            hex_colour() if r.random() < 0.4 else "-",
+            hex_colour() if r.random() < 0.4 else "-",
+            shapes(r, hex_colour),
+            "-", "-", "-", "-", "-", "-",
+            str(r.randint(20, 300)) if r.random() < 0.5 else "-",
+            str(r.randint(20, 300)) if r.random() < 0.2 else "-",
+        ]
+    return " ".join([command] + fields)
+
+
+def every_combination(r):
+    """Each version, ECL, mode and mask (automatic and forced) once."""
+    for version in range(1, 41):
+        for ecl in "LMQH":
+            for mode, alphabet in (("N", b"0123456789"), ("A", ALNUM), ("B", bytes(range(256)))):
+                for mask in "-01234567":
+                    data = bytes(r.choices(alphabet, k=r.randint(1, 5)))
+                    yield f"qr {hx(data)} {ecl} {version} {mode} {mask}"
+
+
+def answers(program, lines):
+    """One answer per request. A crash is narrowed down to the request behind it."""
+    p = subprocess.run([str(program)], input="\n".join(lines) + "\n", capture_output=True, text=True, timeout=600)
+    out = p.stdout.splitlines()
+    if p.returncode == 0 and len(out) == len(lines):
+        return out
+    if len(lines) == 1:
+        return [f"CRASH exit {p.returncode}: {p.stderr.strip()[-200:]}"]
+    half = len(lines) // 2
+    return answers(program, lines[:half]) + answers(program, lines[half:])
+
+
+def compare(lines):
+    """Returns (counts, mismatches) for one batch of same-command requests."""
+    command = lines[0].split(" ", 1)[0]
+    counts, wrong = collections.Counter(), []
+    for line, mine, theirs in zip(lines, answers(BQR, lines), answers(FAST, lines)):
+        both_ok = mine.startswith("ok ") and theirs.startswith("ok ")
+        both_err = mine.startswith("err ") and theirs.startswith("err ")
+        # For pictures and SVG the two programs word their errors differently.
+        if (both_ok and mine == theirs) or (both_err and (command in ("svg", "png") or mine == theirs)):
+            counts["ok" if both_ok else "error"] += 1
+        else:
+            wrong.append((line, mine[:200], theirs[:200]))
+    return counts, wrong
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--bqr", type=pathlib.Path, default=HERE.parent / "blood-qr")
+    parser.add_argument("--seed", type=int, default=1)
+    parser.add_argument("--self-test", action="store_true", help="check that a real difference is reported")
+    args = parser.parse_args()
+    bqr = args.bqr.resolve()
+    if not (bqr / "bqr" / "package.blood").exists():
+        sys.exit(f"no bqr checkout at {bqr}")
+    version, commit = base.describe(bqr)
+    WORK.mkdir(exist_ok=True)
+    print("building...", file=sys.stderr)
+    src = base.stage(bqr)
+    base.run([base.find_blood(), "pkg", "fetch"], cwd=src)
+    base.build_blood(src, "conform.main", BQR.name)
+    base.build_fast_qr()
+
+    if args.self_test:
+        a, b = "qr 61 M 1 B 0", "qr 61 M 1 B 1"
+        mine, theirs = answers(BQR, [a])[0], answers(FAST, [b])[0]
+        assert answers(BQR, [a]) == answers(FAST, [a]), "same request should match"
+        assert mine != theirs, "different masks should differ"
+        print("self-test passed: equal requests match, a changed mask is detected")
+        return
+
+    r = random.Random(args.seed)
+    started = time.time()
+    total_wrong = []
+    print(f"bqr {version} ({commit}), seed {args.seed}")
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, (os.cpu_count() or 2) // 3)) as pool:
+        for command, (count, batch) in SIZES.items():
+            lines = [request(r, command) for _ in range(count)]
+            if command == "qr":
+                lines += list(every_combination(r))
+            counts, wrong = collections.Counter(), []
+            for c, w in pool.map(compare, (lines[i:i + batch] for i in range(0, len(lines), batch))):
+                counts += c
+                wrong += w
+            total_wrong += wrong
+            print(f"{command:5} {len(lines):7} requests: {counts['ok']} identical output, "
+                  f"{counts['error']} both refused, {len(wrong)} differ", flush=True)
+    report = WORK / f"differential-{args.seed}.txt"
+    report.write_text("".join(f"{a}\n  bqr:     {b}\n  fast_qr: {c}\n" for a, b, c in total_wrong))
+    print(f"{len(total_wrong)} differences; details in {report}; {time.time() - started:.0f} s")
+    sys.exit(1 if total_wrong else 0)
+
+
+if __name__ == "__main__":
+    main()
